@@ -17,7 +17,7 @@ async fn poll_n_times(mut n_poll: usize) {
 }
 
 fn main() {
-    thread::spawn(|| {
+    let worker = thread::spawn(|| {
         println!("thread hello");
         block_on(async {
             println!("thread async hello");
@@ -34,4 +34,5 @@ fn main() {
         println!("main async bye");
     });
     println!("main bye");
+    worker.join().unwrap();
 }

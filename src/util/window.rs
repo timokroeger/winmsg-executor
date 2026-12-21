@@ -1,10 +1,11 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    ffi::CStr,
     marker::PhantomData,
-    mem,
     pin::Pin,
-    ptr::{self, NonNull},
-    sync::Once,
+    ptr,
+    rc::Rc,
+    sync::OnceLock,
 };
 
 use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
@@ -25,13 +26,6 @@ fn get_instance_handle() -> HINSTANCE {
     unsafe { ptr::from_ref(&__ImageBase) as _ }
 }
 
-struct SubClassInformation {
-    wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
-    // Erased pointer type allows `wndproc_setup` to be free of generics.
-    // It simply forwards the pointer and does not need to know type details.
-    user_data: *const (),
-}
-
 /// Wrapper for the arguments to the [`WNDPROC callback function`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nc-winuser-wndproc).
 #[derive(Debug, Clone)]
 pub struct WindowMessage {
@@ -41,8 +35,15 @@ pub struct WindowMessage {
     pub lparam: LPARAM,
 }
 
+// Every UserData begins with this header so one native procedure can
+// dispatch to the Rust function for the right state and closure types.
+struct Header {
+    dispatch: unsafe fn(*const Header, WindowMessage) -> Option<LRESULT>,
+}
+
 #[repr(C)]
 struct UserData<S, F> {
+    header: Header,
     state: S,
     wndproc: F,
 }
@@ -78,12 +79,97 @@ pub enum WindowType {
 /// Window could not be created.
 ///
 /// Possible failure reasons:
-/// * `WM_NCCREATE` message was handled but did not return 0
+/// * `WM_NCCREATE` message returned 0
 /// * `WM_CREATE` message was handled but returned -1
 /// * Reached the maximum number of 10000 window handles per process:
 ///   <https://devblogs.microsoft.com/oldnewthing/20070718-00/?p=25963>
 #[derive(Debug)]
 pub struct WindowCreationError;
+
+pub(crate) struct WindowClass {
+    pub(crate) name: &'static CStr,
+    atom: OnceLock<u16>,
+}
+
+impl WindowClass {
+    pub(crate) const fn new(name: &'static CStr) -> Self {
+        Self {
+            name,
+            atom: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn matches(&self, hwnd: HWND) -> bool {
+        !hwnd.is_null()
+            && self
+                .atom
+                .get()
+                .is_some_and(|&atom| (unsafe { GetClassLongA(hwnd, GCW_ATOM) }) == u32::from(atom))
+    }
+
+    pub(crate) fn create<S, F>(
+        &self,
+        parent: HWND,
+        state: S,
+        handler: F,
+    ) -> Result<Window<S>, WindowCreationError>
+    where
+        F: Fn(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
+    {
+        let class_name = self.name.as_ptr().cast();
+        let instance = get_instance_handle();
+        let atom = self.atom.get_or_init(|| unsafe {
+            RegisterClassA(&WNDCLASSA {
+                hInstance: instance,
+                lpszClassName: class_name,
+                lpfnWndProc: Some(wndproc),
+                ..Default::default()
+            })
+        });
+        if *atom == 0 {
+            return Err(WindowCreationError);
+        }
+
+        // WM_NCCREATE takes the window's strong reference from this slot.
+        let data = Rc::into_raw(Rc::new(UserData {
+            header: Header {
+                dispatch: dispatch::<S, F>,
+            },
+            state,
+            wndproc: handler,
+        }));
+        let slot = Cell::new(data.cast::<Header>());
+        let child = !parent.is_null() && parent != HWND_MESSAGE;
+        let size = if child { 0 } else { CW_USEDEFAULT };
+        let hwnd = unsafe {
+            CreateWindowExA(
+                0,
+                class_name,
+                ptr::null(),
+                if child { WS_CHILD } else { 0 },
+                size,
+                size,
+                size,
+                size,
+                parent,
+                ptr::null_mut(),
+                instance,
+                ptr::from_ref(&slot).cast(),
+            )
+        };
+        if !slot.get().is_null() {
+            // Creation failed before the window took ownership.
+            unsafe { drop(Rc::from_raw(data)) };
+        }
+        if hwnd.is_null() {
+            return Err(WindowCreationError);
+        }
+        Ok(Window {
+            hwnd,
+            _state: PhantomData,
+        })
+    }
+}
 
 impl<S> Window<S> {
     /// Creates a new window with a `wndproc` closure.
@@ -101,55 +187,12 @@ impl<S> Window<S> {
     where
         F: Fn(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
     {
-        let class_name = c"winmsg-executor".as_ptr().cast();
-
-        // A class must only be unregistered when it was registered from a DLL which
-        // is unloaded during program execution: For now, an unsupported use case.
-        static CLASS_REGISTRATION: Once = Once::new();
-        CLASS_REGISTRATION.call_once(|| {
-            let mut wnd_class: WNDCLASSA = unsafe { std::mem::zeroed() };
-            wnd_class.lpfnWndProc = Some(wndproc_setup);
-            wnd_class.hInstance = get_instance_handle();
-            wnd_class.lpszClassName = class_name;
-            unsafe { RegisterClassA(&wnd_class) };
-        });
-
-        // Pass the closure and state as user data to our typed window process.
-        let subclassinfo = SubClassInformation {
-            wndproc: wndproc_typed::<S, F>,
-            user_data: Box::into_raw(Box::new(UserData { state, wndproc })).cast(),
+        static CLASS: WindowClass = WindowClass::new(c"winmsg-executor");
+        let parent = match window_type {
+            WindowType::TopLevel => ptr::null_mut(),
+            WindowType::MessageOnly => HWND_MESSAGE,
         };
-
-        let hwnd = unsafe {
-            CreateWindowExA(
-                0,
-                class_name,
-                ptr::null(),
-                0,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
-                match window_type {
-                    WindowType::TopLevel => ptr::null_mut(),
-                    WindowType::MessageOnly => HWND_MESSAGE,
-                },
-                ptr::null_mut(),
-                get_instance_handle(),
-                // The subclass info can be passed as a pointer to the
-                // stack-allocated variable because it will only be accessed
-                // during the `CreateWindowExA()` call and not afterwards.
-                ptr::from_ref(&subclassinfo).cast(),
-            )
-        };
-        if hwnd.is_null() {
-            return Err(WindowCreationError);
-        }
-
-        Ok(Self {
-            hwnd,
-            _state: PhantomData,
-        })
+        CLASS.create(parent, state, wndproc)
     }
 
     /// Same as [`Window::new()`] but allows the closure to be `FnMut`.
@@ -176,8 +219,24 @@ impl<S> Window<S> {
         })
     }
 
-    fn user_data(&self) -> &UserData<S, ()> {
-        unsafe { &*(GetWindowLongPtrA(self.hwnd, GWLP_USERDATA) as *const _) }
+    /// Transfer cleanup to the native parent or the window procedure.
+    pub(crate) fn detach(self)
+    where
+        S: 'static,
+    {
+        std::mem::forget(self);
+    }
+
+    /// # Safety
+    /// The caller must guarantee a live window of this state type on
+    /// this thread for the entire borrow.
+    pub(crate) unsafe fn state_of<'a>(hwnd: HWND) -> Option<Pin<&'a S>> {
+        // The repr(C) prefix through state is independent of the closure type.
+        let raw = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as *const UserData<S, ()>;
+        if raw.is_null() {
+            return None;
+        }
+        Some(Pin::new_unchecked(&(*raw).state))
     }
 
     /// Returns this window's raw window handle.
@@ -187,56 +246,33 @@ impl<S> Window<S> {
 
     /// Returns a reference to the state shared with the `wndproc` closure.
     pub fn state(&self) -> Pin<&S> {
-        unsafe { Pin::new_unchecked(&self.user_data().state) }
+        unsafe { Self::state_of(self.hwnd).unwrap() }
     }
 }
 
-unsafe extern "system" fn wndproc_setup(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let create_params = lparam as *const CREATESTRUCTA;
-        let subclassinfo = &*((*create_params).lpCreateParams as *const SubClassInformation);
-
-        // Replace our `wndproc` with the one using the correct type.
-        SetWindowLongPtrA(hwnd, GWLP_WNDPROC, subclassinfo.wndproc as usize as _);
-
-        // Attach user data to the window so it can be accessed from the
-        // `wndproc` callback function when receiving other messages.
-        // https://devblogs.microsoft.com/oldnewthing/20191014-00/?p=102992
-        SetWindowLongPtrA(hwnd, GWLP_USERDATA, subclassinfo.user_data as _);
-
-        // Forward this message to the freshly registered subclass wndproc.
-        SendMessageA(hwnd, msg, wparam, lparam)
-    } else {
-        // This code path is only reached for messages before `WM_NCCREATE`.
-        // On Windows 10/11 `WM_GETMINMAXINFO` is the first and only message
-        // before `WM_NCCREATE`.
-        DefWindowProcA(hwnd, msg, wparam, lparam)
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let mut raw = GetWindowLongPtrA(hwnd, GWLP_USERDATA) as *const Header;
+    if msg == WM_NCCREATE && raw.is_null() {
+        // CreateWindowExA passes the stack slot only during construction.
+        let create = &*(lparam as *const CREATESTRUCTA);
+        let Some(slot) = create.lpCreateParams.cast::<Cell<*const Header>>().as_ref() else {
+            return 0;
+        };
+        SetLastError(0);
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, slot.get() as _);
+        if GetLastError() != 0 {
+            return 0;
+        }
+        raw = slot.replace(ptr::null());
     }
-}
-
-unsafe extern "system" fn wndproc_typed<S, F>(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT
-where
-    F: Fn(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
-{
-    let user_data_ptr: NonNull<UserData<S, F>> = if mem::size_of::<UserData<S, F>>() == 0 {
-        NonNull::dangling()
-    } else {
-        NonNull::new_unchecked(GetWindowLongPtrA(hwnd, GWLP_USERDATA) as _)
-    };
-    let user_data = user_data_ptr.as_ref();
-
-    let ret = (user_data.wndproc)(
-        Pin::new_unchecked(&user_data.state),
+    if raw.is_null() {
+        return DefWindowProcA(hwnd, msg, wparam, lparam);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
+    }
+    let ret = ((*raw).dispatch)(
+        raw,
         WindowMessage {
             hwnd,
             msg,
@@ -244,22 +280,24 @@ where
             lparam,
         },
     );
-
-    if msg == WM_CLOSE {
-        // We manage the window lifetime ourselves. Prevent the default
-        // handler from calling `DestroyWindow()` to keep the state
-        // allocated until the window wrapper struct is dropped.
-        return 0;
+    match msg {
+        WM_CLOSE | WM_NCDESTROY => 0,
+        _ => ret.unwrap_or_else(|| DefWindowProcA(hwnd, msg, wparam, lparam)),
     }
+}
 
-    if msg == WM_NCDESTROY {
-        // This is the very last message received by this function before
-        // the window is destroyed. Deallocate the window user data.
-        drop(Box::from_raw(user_data_ptr.as_ptr()));
-        return 0;
+unsafe fn dispatch<S, F>(raw: *const Header, msg: WindowMessage) -> Option<LRESULT>
+where
+    F: Fn(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
+{
+    // WM_NCDESTROY takes the window's reference. Each other callback holds
+    // its own in case nested dispatch destroys the window before it returns.
+    let raw = raw.cast::<UserData<S, F>>();
+    if msg.msg != WM_NCDESTROY {
+        Rc::increment_strong_count(raw);
     }
-
-    ret.unwrap_or_else(|| DefWindowProcA(hwnd, msg, wparam, lparam))
+    let data = Rc::from_raw(raw);
+    (data.wndproc)(Pin::new_unchecked(&data.state), msg)
 }
 
 #[cfg(test)]
@@ -271,6 +309,39 @@ mod test {
         cell::Cell,
         rc::{Rc, Weak},
     };
+
+    #[test]
+    fn failed_creation_drops_state() {
+        let state = Rc::new(());
+        for (message, result) in [(WM_NCCREATE, 0), (WM_CREATE, -1)] {
+            let window = Window::new(WindowType::MessageOnly, state.clone(), move |_, msg| {
+                (msg.msg == message).then_some(result)
+            });
+            assert!(window.is_err());
+            assert_eq!(Rc::strong_count(&state), 1);
+        }
+    }
+
+    #[test]
+    fn state_survives_destruction_during_callback() {
+        let owner = Rc::new(Cell::new(None));
+        let weak = Rc::downgrade(&owner);
+        let state = Rc::new(Cell::new(false));
+        let window = Window::new(WindowType::MessageOnly, state.clone(), move |state, msg| {
+            if msg.msg == WM_USER {
+                drop(weak.upgrade().unwrap().take());
+                state.set(true);
+                return Some(0);
+            }
+            None
+        })
+        .unwrap();
+        let hwnd = window.hwnd();
+        owner.set(Some(window));
+        unsafe { SendMessageA(hwnd, WM_USER, 0, 0) };
+        assert!(state.get());
+        assert_eq!(Rc::strong_count(&state), 1);
+    }
 
     #[test]
     fn create_destroy_messages() {

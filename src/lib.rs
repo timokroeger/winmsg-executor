@@ -1,94 +1,105 @@
 #![doc = include_str!("../README.md")]
 
+mod task;
 pub mod util;
 
 use std::{
     any::Any,
     cell::Cell,
     future::Future,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem,
     panic::{self, AssertUnwindSafe},
-    pin::{pin, Pin},
-    ptr::{self, NonNull},
+    pin::Pin,
+    ptr,
+    rc::{Rc, Weak},
     task::{Context, Poll, Waker},
 };
 
-use async_task::Runnable;
-use util::{Window, WindowType};
+use util::MsgFilterHook;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::util::MsgFilterHook;
-
-const MSG_ID_WAKE: u32 = WM_USER;
-
+type Panic = Box<dyn Any + Send>;
 thread_local! {
-    static PANIC_PAYLOAD: Cell<Option<Box<dyn Any + Send + 'static>>> = const { Cell::new(None) };
-    static EXECUTOR_WINDOW: Window<()> = Window::new(WindowType::MessageOnly, (), |_, msg| {
-        if msg.msg == MSG_ID_WAKE {
-            let runnable = unsafe {
-                let runnable_ptr = NonNull::new_unchecked(msg.lparam as *mut _);
-                Runnable::<()>::from_raw(runnable_ptr)
-            };
-            if let Err(panic_payload) = panic::catch_unwind(|| runnable.run()) {
-                PANIC_PAYLOAD.set(Some(panic_payload));
-            }
-            Some(0)
+    static PANIC_PAYLOAD: Cell<Option<Panic>> = const { Cell::new(None) };
+}
+
+// Never unwind through a Windows callback. Resume at the next Rust pump boundary.
+fn record_panic(payload: Panic) {
+    PANIC_PAYLOAD.with(|slot| {
+        if let Some(first) = slot.take() {
+            slot.set(Some(first));
+            // A second panic payload may itself panic on drop.
+            mem::forget(payload);
         } else {
-            None
+            slot.set(Some(payload));
         }
-    })
-    .unwrap();
+    });
 }
 
-/// An owned permission to join on a task (await its termination).
-///
-/// If a `JoinHandle` is dropped, the task continues running in the
-/// background and its return value is lost.
-pub struct JoinHandle<T> {
-    task: ManuallyDrop<async_task::Task<T>>,
-}
-
-// Keep the task running when dropped.
-impl<T> Drop for JoinHandle<T> {
-    fn drop(&mut self) {
-        let task = unsafe { ManuallyDrop::take(&mut self.task) };
-        task.detach();
+fn resume_panic() {
+    if let Some(payload) = PANIC_PAYLOAD.take() {
+        panic::resume_unwind(payload);
     }
 }
+
+enum Join<T> {
+    Pending(Option<Waker>),
+    Ready(T),
+    Gone,
+}
+
+// Dropping the handle discards the waiter immediately. The task only holds
+// a weak reference and can still run to completion in the current scope.
+struct Sender<T>(Weak<Cell<Join<T>>>);
+
+impl<T> Sender<T> {
+    fn finish(&mut self, state: Join<T>) {
+        if let Some(slot) = mem::take(&mut self.0).upgrade() {
+            if let Join::Pending(Some(waker)) = slot.replace(state) {
+                waker.wake();
+            }
+        }
+    }
+}
+
+impl<T> Drop for Sender<T> {
+    fn drop(&mut self) {
+        self.finish(Join::Gone);
+    }
+}
+
+/// A thread-local handle to a spawned task's result.
+///
+/// Dropping the handle detaches the task until it finishes or its scope ends.
+/// A completed result can still be collected after the scope ends. Awaiting a
+/// cancelled task or polling a handle after taking its result panics.
+pub struct JoinHandle<T>(Rc<Cell<Join<T>>>);
 
 impl<T> Future for JoinHandle<T> {
     type Output = T;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        pin!(&mut *self.task).poll(cx)
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
+        let waiter = cx.waker().clone();
+        match self.0.replace(Join::Gone) {
+            Join::Ready(value) => Poll::Ready(value),
+            Join::Pending(previous) => {
+                self.0.set(Join::Pending(Some(waiter)));
+                drop(previous);
+                Poll::Pending
+            }
+            Join::Gone => panic!("task cancelled or result already taken"),
+        }
     }
 }
 
-unsafe fn spawn_unchecked_lifetime<T>(future: impl Future<Output = T>) -> JoinHandle<T> {
-    let hwnd = EXECUTOR_WINDOW.with(|w| w.hwnd());
-
-    // SAFETY: The `future` does not need to be `Send` because the thread that
-    // receives the runnable is our own, meaning the runnable is also dropped
-    // on the original thread.
-    let (runnable, task) = unsafe {
-        async_task::spawn_unchecked(future, move |runnable: Runnable| {
-            PostMessageA(hwnd, MSG_ID_WAKE, 0, runnable.into_raw().as_ptr() as _);
-        })
-    };
-
-    // Trigger initial poll.
-    runnable.schedule();
-
-    JoinHandle {
-        task: ManuallyDrop::new(task),
-    }
-}
-
-/// Spawns a new future on the current thread.
+/// Spawns a future in the current [`block_on()`] or [`MessageLoop::run()`] scope.
 ///
-/// This function may be used to spawn tasks when the message loop is not running.
-/// The provided future starts running once the message loop is entered with
-/// [`block_on()`] or [`MessageLoop::run()`].
+/// Spawned tasks share the scope of the task that spawned them. They can outlive
+/// that task, but unfinished tasks are cancelled when the scope returns.
+///
+/// # Panics
+///
+/// Panics if called outside an active scope.
 ///
 /// # Examples
 ///
@@ -102,47 +113,35 @@ unsafe fn spawn_unchecked_lifetime<T>(future: impl Future<Output = T>) -> JoinHa
 /// }
 /// ```
 pub fn spawn_local<T: 'static>(future: impl Future<Output = T> + 'static) -> JoinHandle<T> {
-    // SAFETY: future is `'static`
-    unsafe { spawn_unchecked_lifetime(future) }
+    let slot = Rc::new(Cell::new(Join::Pending(None)));
+    let mut sender = Sender(Rc::downgrade(&slot));
+    task::spawn(Box::pin(async move {
+        sender.finish(Join::Ready(future.await));
+    }));
+    JoinHandle(slot)
 }
 
-/// Runs a future to completion on the calling thread's message loop.
+/// Runs a possibly borrowed future on the calling thread's message loop.
 ///
-/// Runs the provided future on the current thread, blocking until it completes.
-/// Any tasks spawned from the same thread using [`spawn_local()`] also run concurrently.
-/// Note that all spawned tasks are suspended after [`block_on()`] returns.
-/// Calling [`block_on()`] again resumes the spawned tasks.
+/// Each call owns a fresh scope. Pending tasks spawned in it are dropped on
+/// this thread before returning, including when a panic unwinds the loop.
 ///
 /// # Panics
 ///
-/// Panics if the message loop quits before the future completes.
-/// This can happen when the future or any spawned task calls the
-/// `PostQuitMessage()` WinAPI function.
-pub fn block_on<'a, T: 'a>(future: impl Future<Output = T> + 'a) -> T {
-    let msg_loop = &MessageLoop::new();
-
-    // Wrap the future so it quits the message loop when finished.
-    // SAFETY: All borrowed variables outlive the task itself because we only
-    // return from this function after the task has finished.
-    let task = unsafe {
-        spawn_unchecked_lifetime(async move {
-            let result = future.await;
-            msg_loop.quit();
-            result
-        })
+/// Panics if the message loop quits before the future completes, for example
+/// after a call to `PostQuitMessage()`.
+pub fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let msg_loop = MessageLoop::new();
+    let mut result = None;
+    let root = async {
+        result = Some(future.await);
+        msg_loop.quit();
     };
-
-    msg_loop.run_loop(|_| FilterResult::Forward);
-
-    poll_ready(task).expect("received unexpected quit message")
-}
-
-fn poll_ready<T>(future: impl Future<Output = T>) -> Result<T, ()> {
-    let future = pin!(future);
-    match future.poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(result) => Ok(result),
-        Poll::Pending => Err(()),
-    }
+    task::scope(Some(Box::pin(root)), || {
+        msg_loop.run_loop(|_| FilterResult::Forward)
+    });
+    resume_panic();
+    result.expect("received unexpected quit message")
 }
 
 /// Return value of the filter closure passed to [`MessageLoop::run`].
@@ -172,27 +171,20 @@ impl MessageLoop {
     }
 
     fn run_loop(&self, filter: impl Fn(&MSG) -> FilterResult) {
-        let executor_hwnd = EXECUTOR_WINDOW.with(|ew| ew.hwnd());
-
         while !self.quit.get() {
-            unsafe {
-                let mut msg = MaybeUninit::uninit();
-                if GetMessageA(msg.as_mut_ptr(), ptr::null_mut(), 0, 0) == 0 {
-                    return;
-                }
-                let msg = msg.assume_init();
-
-                // Do not allow the filter to drop our wake messages.
-                let is_wake_message = msg.hwnd == executor_hwnd && msg.message == MSG_ID_WAKE;
-                if is_wake_message || filter(&msg) == FilterResult::Forward {
+            let mut msg = MSG::default();
+            match unsafe { GetMessageA(&mut msg, ptr::null_mut(), 0, 0) } {
+                -1 => panic!("GetMessage failed: {}", std::io::Error::last_os_error()),
+                0 => break,
+                _ => {}
+            }
+            if task::is_wake(&msg) || filter(&msg) == FilterResult::Forward {
+                unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageA(&msg);
                 }
-
-                if let Some(panic_payload) = PANIC_PAYLOAD.take() {
-                    panic::resume_unwind(panic_payload)
-                }
             }
+            resume_panic();
         }
     }
 
@@ -204,7 +196,7 @@ impl MessageLoop {
     /// which can be used to quit the message loop.
     ///
     /// Like [`block_on()`], this function runs any tasks spawned from the same thread
-    /// using [`spawn_local()`]. All tasks are suspended when this function returns.
+    /// using [`spawn_local()`]. Pending tasks are cancelled when this function returns.
     ///
     /// Installs a [`WH_MSGFILTER`] hook to allow inspection of messages while modal
     /// windows are open.
@@ -220,34 +212,30 @@ impl MessageLoop {
     pub fn run(filter: impl Fn(&MessageLoop, &MSG) -> FilterResult) {
         let msg_loop = MessageLoop::new();
 
-        // Any modal window (i.e. a right-click menu) blocks the main message loop
-        // and dispatches messages internally. To keep the executor running use a
-        // hook to get access to modal windows' internal message loop.
-        // SAFETY: The Drop implementation of MsgFilterHook unregisters the hook,
-        // ensuring that dispatchers will not be called after the end of the scope.
-        let _hook = unsafe {
-            MsgFilterHook::register(|msg| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    let filter_result = filter(&msg_loop, msg);
-                    // When `quit()` is called, it has no real effect because we
-                    // are running in a modal loop. Post a quit message to exit
-                    // the modal message loop to store the panic payload.
-                    if msg_loop.quit.get() {
+        task::scope(None, || {
+            // Modal loops such as popup menus can re-enter this filter.
+            // SAFETY: The guard unregisters the hook before its borrows expire.
+            let _hook = unsafe {
+                MsgFilterHook::register(|msg| {
+                    if task::is_wake(msg) {
+                        return false;
+                    }
+                    let result = panic::catch_unwind(AssertUnwindSafe(|| filter(&msg_loop, msg)));
+                    if msg_loop.quit.get() || result.is_err() {
                         PostMessageA(msg.hwnd, WM_QUIT, 0, 0);
                     }
-                    filter_result == FilterResult::Drop
-                }))
-                .unwrap_or_else(|payload| {
-                    PANIC_PAYLOAD.with(|panic_payload| {
-                        panic_payload.set(Some(payload));
-                    });
-                    // Also exit the modal loop ASAP when a panic occurs.
-                    PostMessageA(msg.hwnd, WM_QUIT, 0, 0);
-                    false
+                    match result {
+                        Ok(action) => action == FilterResult::Drop,
+                        Err(payload) => {
+                            record_panic(payload);
+                            false
+                        }
+                    }
                 })
-            })
-        };
-        msg_loop.run_loop(|msg| filter(&msg_loop, msg));
+            };
+            msg_loop.run_loop(|msg| filter(&msg_loop, msg));
+        });
+        resume_panic();
     }
 
     /// Quits the message loop as soon as possible.
@@ -268,6 +256,7 @@ mod test {
     use windows_sys::Win32::Foundation::HWND;
 
     use super::*;
+    use util::{Window, WindowType};
 
     fn post_thread_message(msg: u32) {
         unsafe { PostMessageA(ptr::null_mut(), msg, 0, 0) };
@@ -390,24 +379,24 @@ mod test {
         // in parallel and we do not want to close the window of another test.
         let window_name = c"running_spawned_with_modal_dialog";
 
-        let task = spawn_local(async {
-            // Wait for modal window to be open.
-            while window_by_name(window_name).is_null() {
-                yield_now().await;
-            }
-
-            // Do some async work with modal dialog open.
-            for _ in 0..10 {
-                yield_now().await;
-            }
-
-            // Close the modal window.
-            unsafe {
-                SendMessageA(window_by_name(window_name), WM_CLOSE, 0, 0);
-            }
-        });
-
         block_on(async {
+            let task = spawn_local(async move {
+                // Wait for modal window to be open.
+                while window_by_name(window_name).is_null() {
+                    yield_now().await;
+                }
+
+                // Do some async work with modal dialog open.
+                for _ in 0..10 {
+                    yield_now().await;
+                }
+
+                // Close the modal window.
+                unsafe {
+                    SendMessageA(window_by_name(window_name), WM_CLOSE, 0, 0);
+                }
+            });
+
             unsafe {
                 MessageBoxA(
                     ptr::null_mut(),
@@ -424,7 +413,7 @@ mod test {
     // The panic is rather an convenient way to signal if the filter closure is
     // reentered (which is the expected behaviour).
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Filter closure reentered")]
     fn reenter_filter_closure_panic() {
         // The window name must be unique for each test because cargo runs tests
         // in parallel and we do not want to close the window of another test.
@@ -491,33 +480,36 @@ mod test {
         // in parallel and we do not want to close the window of another test.
         let window_name = c"message_loop_with_modal_dialog";
 
-        spawn_local(async {
-            unsafe {
-                MessageBoxA(
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    window_name.as_ptr() as _,
-                    0,
-                );
-            }
-        });
-
-        spawn_local(async {
-            // Check if modal window is actually open.
-            assert!(!window_by_name(window_name).is_null());
-
-            for i in 0..10 {
-                post_thread_message(WM_USER + i);
-                yield_now().await;
-            }
-
-            // Close modal window again.
-            unsafe { SendMessageA(window_by_name(window_name), WM_CLOSE, 0, 0) };
-        });
-
         let expected_msg = Cell::new(0);
+        post_thread_message(WM_APP);
         MessageLoop::run(|msg_loop, msg| {
-            if msg.hwnd.is_null() && msg.message >= WM_USER {
+            if msg.hwnd.is_null() && msg.message == WM_APP {
+                spawn_local(async move {
+                    unsafe {
+                        MessageBoxA(
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                            window_name.as_ptr() as _,
+                            0,
+                        );
+                    }
+                });
+
+                spawn_local(async move {
+                    // Check if modal window is actually open.
+                    assert!(!window_by_name(window_name).is_null());
+
+                    for i in 0..10 {
+                        post_thread_message(WM_USER + i);
+                        yield_now().await;
+                    }
+
+                    // Close modal window again.
+                    unsafe { SendMessageA(window_by_name(window_name), WM_CLOSE, 0, 0) };
+                });
+
+                FilterResult::Drop
+            } else if msg.hwnd.is_null() && msg.message >= WM_USER {
                 assert_eq!(msg.message, WM_USER + expected_msg.get());
                 expected_msg.set(expected_msg.get() + 1);
                 msg_loop.quit_when_idle();
@@ -561,36 +553,36 @@ mod test {
 
     #[test]
     fn disallow_wake_message_filtering() {
-        let msg_loop = MessageLoop::new();
-        let msg_loop = Box::leak(Box::new(msg_loop));
-
-        // `MSG_ID_WAKE` message for the custom should be filtered by the run loop filter below.
-        let custom_wnd = Window::new(WindowType::MessageOnly, (), |_, msg| {
-            assert_ne!(msg.msg, MSG_ID_WAKE);
+        let custom = Window::new(WindowType::MessageOnly, Cell::new(false), |seen, msg| {
+            if msg.msg == WM_USER {
+                seen.set(true);
+            }
             None
         })
         .unwrap();
         unsafe {
-            PostMessageA(custom_wnd.hwnd(), MSG_ID_WAKE, 0, 0);
+            PostMessageA(custom.hwnd(), WM_USER, 0, 0);
         }
 
-        // Spawn a task to ensure that the executor window also has a wake message,
-        // which must not be filtered.
-        spawn_local(async {
-            yield_now().await;
-            yield_now().await;
-            yield_now().await;
-            msg_loop.quit();
-        });
-
-        msg_loop.run_loop(|msg| {
-            // This test is to ensure that this callback is not even called for internal wake messages.
-            if msg.message == MSG_ID_WAKE {
-                assert_ne!(msg.hwnd, EXECUTOR_WINDOW.with(|ew| ew.hwnd()));
+        let ran = Rc::new(Cell::new(false));
+        MessageLoop::run(|msg_loop, msg| {
+            if msg.message == WM_USER {
+                assert_eq!(msg.hwnd, custom.hwnd());
+                let ran = ran.clone();
+                spawn_local(async move {
+                    yield_now().await;
+                    ran.set(true);
+                    post_thread_message(WM_APP);
+                });
                 FilterResult::Drop
             } else {
+                if msg.message == WM_APP {
+                    msg_loop.quit();
+                }
                 FilterResult::Forward
             }
         });
+        assert!(ran.get());
+        assert!(!custom.state().get());
     }
 }
