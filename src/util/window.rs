@@ -1,9 +1,9 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     marker::PhantomData,
-    mem,
     pin::Pin,
-    ptr::{self, NonNull},
+    ptr,
+    rc::Rc,
     sync::Once,
 };
 
@@ -29,7 +29,7 @@ struct SubClassInformation {
     wndproc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
     // Erased pointer type allows `wndproc_setup` to be free of generics.
     // It simply forwards the pointer and does not need to know type details.
-    user_data: *const (),
+    user_data: Cell<*const ()>,
 }
 
 /// Wrapper for the arguments to the [`WNDPROC callback function`](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nc-winuser-wndproc).
@@ -41,16 +41,30 @@ pub struct WindowMessage {
     pub lparam: LPARAM,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowLifecycle {
+    Creating,
+    Valid,
+    Dropping,
+    Destroyed,
+}
+
 #[repr(C)]
-struct UserData<S, F> {
+struct SharedState<S> {
+    lifecycle: Cell<WindowLifecycle>,
     state: S,
-    wndproc: F,
+}
+
+#[repr(C)]
+struct Shared<S, F> {
+    // Keep this first so Window<S> can borrow it without knowing F.
+    data: SharedState<S>,
+    wndproc_closure: F,
 }
 
 /// Owned window handle.
 ///
 /// Dropping the handle destroys the window.
-#[derive(Debug)]
 pub struct Window<S> {
     hwnd: HWND,
     _state: PhantomData<S>,
@@ -58,6 +72,7 @@ pub struct Window<S> {
 
 impl<S> Drop for Window<S> {
     fn drop(&mut self) {
+        self.shared_state().lifecycle.set(WindowLifecycle::Dropping);
         unsafe { DestroyWindow(self.hwnd) };
     }
 }
@@ -78,7 +93,7 @@ pub enum WindowType {
 /// Window could not be created.
 ///
 /// Possible failure reasons:
-/// * `WM_NCCREATE` message was handled but did not return 0
+/// * `WM_NCCREATE` message was handled and returned 0
 /// * `WM_CREATE` message was handled but returned -1
 /// * Reached the maximum number of 10000 window handles per process:
 ///   <https://devblogs.microsoft.com/oldnewthing/20070718-00/?p=25963>
@@ -96,7 +111,7 @@ impl<S> Window<S> {
     pub fn new<F>(
         window_type: WindowType,
         state: S,
-        wndproc: F,
+        wndproc_closure: F,
     ) -> Result<Self, WindowCreationError>
     where
         F: Fn(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
@@ -115,9 +130,22 @@ impl<S> Window<S> {
         });
 
         // Pass the closure and state as user data to our typed window process.
+        let shared = Rc::pin(Shared {
+            data: SharedState {
+                lifecycle: Cell::new(WindowLifecycle::Creating),
+                state,
+            },
+            wndproc_closure,
+        });
+        // SAFETY: The raw owner keeps the allocation pinned until it is released.
+        let user_data_ptr = Rc::into_raw(unsafe { Pin::into_inner_unchecked(shared.clone()) });
+
+        // We cannot set the user data at this point because the window handle is not yet created.
+        // Pass the correctly typed window procedure and user data pointer as arguments to
+        // `CreateWindowExA()` and set them in `wndproc_setup()` when receiving `WM_NCCREATE`.
         let subclassinfo = SubClassInformation {
             wndproc: wndproc_typed::<S, F>,
-            user_data: Box::into_raw(Box::new(UserData { state, wndproc })).cast(),
+            user_data: Cell::new(user_data_ptr.cast()),
         };
 
         let hwnd = unsafe {
@@ -142,10 +170,15 @@ impl<S> Window<S> {
                 ptr::from_ref(&subclassinfo).cast(),
             )
         };
-        if hwnd.is_null() {
+        if !subclassinfo.user_data.get().is_null() {
+            // SAFETY: WM_NCCREATE did not take ownership of the raw reference.
+            unsafe { drop(Rc::from_raw(user_data_ptr)) };
+        }
+        if hwnd.is_null() || shared.data.lifecycle.get() == WindowLifecycle::Destroyed {
             return Err(WindowCreationError);
         }
 
+        shared.data.lifecycle.set(WindowLifecycle::Valid);
         Ok(Self {
             hwnd,
             _state: PhantomData,
@@ -160,24 +193,20 @@ impl<S> Window<S> {
     pub fn new_checked<F>(
         window_type: WindowType,
         state: S,
-        wndproc: F,
+        wndproc_closure: F,
     ) -> Result<Self, WindowCreationError>
     where
         F: FnMut(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
     {
-        let wndproc = RefCell::new(wndproc);
+        let wndproc_closure = RefCell::new(wndproc_closure);
         Self::new(window_type, state, move |state, msg| {
-            // Detect when `wndproc` is re-entered, which can happen when the user
+            // Detect when `wndproc_closure` is re-entered, which can happen when the user
             // provided handler creates a modal dialog (e.g., a popup-menu). Rust rules
             // do not allow us to create a second mutable reference to the user-provided
             // handler. Run the default window procedure instead.
-            let mut wndproc = wndproc.try_borrow_mut().ok()?;
-            wndproc(state, msg)
+            let mut wndproc_closure = wndproc_closure.try_borrow_mut().ok()?;
+            wndproc_closure(state, msg)
         })
-    }
-
-    fn user_data(&self) -> &UserData<S, ()> {
-        unsafe { &*(GetWindowLongPtrA(self.hwnd, GWLP_USERDATA) as *const _) }
     }
 
     /// Returns this window's raw window handle.
@@ -187,7 +216,16 @@ impl<S> Window<S> {
 
     /// Returns a reference to the state shared with the `wndproc` closure.
     pub fn state(&self) -> Pin<&S> {
-        unsafe { Pin::new_unchecked(&self.user_data().state) }
+        // SAFETY: The window holds the pinned allocation for this borrow.
+        unsafe { Pin::new_unchecked(&self.shared_state().state) }
+    }
+
+    fn shared_state(&self) -> &SharedState<S> {
+        let state = unsafe { GetWindowLongPtrA(self.hwnd, GWLP_USERDATA) } as *const SharedState<S>;
+        assert!(!state.is_null(), "window has no user data");
+        // SAFETY: SharedState<S> is the first field of the repr(C) allocation.
+        // The window owns a strong reference until WM_NCDESTROY during Drop.
+        unsafe { &*state }
     }
 }
 
@@ -207,7 +245,11 @@ unsafe extern "system" fn wndproc_setup(
         // Attach user data to the window so it can be accessed from the
         // `wndproc` callback function when receiving other messages.
         // https://devblogs.microsoft.com/oldnewthing/20191014-00/?p=102992
-        SetWindowLongPtrA(hwnd, GWLP_USERDATA, subclassinfo.user_data as _);
+        SetWindowLongPtrA(
+            hwnd,
+            GWLP_USERDATA,
+            subclassinfo.user_data.replace(ptr::null()) as _,
+        );
 
         // Forward this message to the freshly registered subclass wndproc.
         SendMessageA(hwnd, msg, wparam, lparam)
@@ -228,15 +270,17 @@ unsafe extern "system" fn wndproc_typed<S, F>(
 where
     F: Fn(Pin<&S>, WindowMessage) -> Option<LRESULT> + 'static,
 {
-    let user_data_ptr: NonNull<UserData<S, F>> = if mem::size_of::<UserData<S, F>>() == 0 {
-        NonNull::dangling()
-    } else {
-        NonNull::new_unchecked(GetWindowLongPtrA(hwnd, GWLP_USERDATA) as _)
+    let shared_ptr = unsafe { GetWindowLongPtrA(hwnd, GWLP_USERDATA) as *const Shared<S, F> };
+    assert!(
+        !shared_ptr.is_null(),
+        "window handle is invalid or has no user data"
+    );
+    let shared = unsafe {
+        Rc::increment_strong_count(shared_ptr);
+        Rc::from_raw(shared_ptr)
     };
-    let user_data = user_data_ptr.as_ref();
-
-    let ret = (user_data.wndproc)(
-        Pin::new_unchecked(&user_data.state),
+    let ret = (shared.wndproc_closure)(
+        Pin::new_unchecked(&shared.data.state),
         WindowMessage {
             hwnd,
             msg,
@@ -253,9 +297,18 @@ where
     }
 
     if msg == WM_NCDESTROY {
+        // Windows also destroys the window when creation is rejected.
+        assert!(
+            matches!(
+                shared.data.lifecycle.replace(WindowLifecycle::Destroyed),
+                WindowLifecycle::Creating | WindowLifecycle::Dropping
+            ),
+            "unexpected WM_NCDESTROY received"
+        );
         // This is the very last message received by this function before
-        // the window is destroyed. Deallocate the window user data.
-        drop(Box::from_raw(user_data_ptr.as_ptr()));
+        // the window is destroyed. Release the windows user data reference.
+        unsafe { Rc::decrement_strong_count(shared_ptr) };
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
         return 0;
     }
 
@@ -269,8 +322,74 @@ mod test {
     use super::*;
     use std::{
         cell::Cell,
+        env,
+        process::Command,
         rc::{Rc, Weak},
     };
+
+    #[test]
+    fn creation_rejected_in_wm_nccreate_returns_error() {
+        assert_creation_rejected(WM_NCCREATE, 0);
+    }
+
+    #[test]
+    fn creation_rejected_in_wm_create_returns_error() {
+        assert_creation_rejected(WM_CREATE, -1);
+    }
+
+    fn assert_creation_rejected(reject_message: u32, result: LRESULT) {
+        let rejected = Rc::new(Cell::new(false));
+        let window = Window::new(WindowType::MessageOnly, (), {
+            let rejected = Rc::clone(&rejected);
+            move |_, msg| {
+                if msg.msg == reject_message {
+                    rejected.set(true);
+                    return Some(result);
+                }
+                None
+            }
+        });
+        assert!(
+            rejected.get(),
+            "the callback did not receive {reject_message:#x}"
+        );
+        assert!(matches!(window, Err(WindowCreationError)));
+    }
+
+    #[test]
+    fn destroy_from_closure() {
+        const CHILD: &str = "WINMSG_EXECUTOR_DESTROY_FROM_CLOSURE_CHILD";
+
+        if env::var_os(CHILD).is_some() {
+            let w = Window::new(WindowType::MessageOnly, (), |_, msg| {
+                if msg.msg == WM_USER {
+                    unsafe { DestroyWindow(msg.hwnd) };
+                }
+                None
+            })
+            .unwrap();
+
+            unsafe { SendMessageA(w.hwnd(), WM_USER, 0, 0) };
+            return;
+        }
+
+        // A panic in the Win32 callback aborts its process.
+        let output = Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "util::window::test::destroy_from_closure",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("failed to run destroy_from_closure in a child process");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("unexpected WM_NCDESTROY received"),
+            "expected the child to abort with the destruction panic, got {}\n{stderr}",
+            output.status
+        );
+    }
 
     #[test]
     fn create_destroy_messages() {
