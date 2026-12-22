@@ -420,16 +420,20 @@ mod test {
         });
     }
 
+    fn open_filter_test_dialog(title: &CStr) {
+        // Give the modal loop a message to filter even when there is no user input.
+        EXECUTOR_WINDOW.with(|window| {
+            assert_ne!(unsafe { PostMessageA(window.hwnd(), WM_NULL, 0, 0) }, 0);
+        });
+        unsafe { MessageBoxA(ptr::null_mut(), ptr::null_mut(), title.as_ptr().cast(), 0) };
+    }
+
     // This test does not actually expect the library to panic.
     // The panic is rather an convenient way to signal if the filter closure is
     // reentered (which is the expected behaviour).
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "Filter closure reentered")]
     fn reenter_filter_closure_panic() {
-        // The window name must be unique for each test because cargo runs tests
-        // in parallel and we do not want to close the window of another test.
-        let window_name = c"reenter_filter_closure";
-
         post_thread_message(WM_USER);
 
         let running_filter_closure = Cell::new(false);
@@ -440,14 +444,7 @@ mod test {
             );
 
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                unsafe {
-                    MessageBoxA(
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                        window_name.as_ptr() as _,
-                        0,
-                    );
-                }
+                open_filter_test_dialog(c"reenter_filter_closure_panic");
             }
 
             running_filter_closure.set(false);
@@ -457,10 +454,6 @@ mod test {
 
     #[test]
     fn reenter_filter_closure_quit() {
-        // The window name must be unique for each test because cargo runs tests
-        // in parallel and we do not want to close the window of another test.
-        let window_name = c"reenter_filter_closure";
-
         post_thread_message(WM_USER);
 
         let running_filter_closure = Cell::new(false);
@@ -470,14 +463,7 @@ mod test {
             }
 
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                unsafe {
-                    MessageBoxA(
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                        window_name.as_ptr() as _,
-                        0,
-                    );
-                }
+                open_filter_test_dialog(c"reenter_filter_closure_quit");
             }
 
             running_filter_closure.set(false);
@@ -531,10 +517,6 @@ mod test {
 
     #[test]
     fn reenter_filter_closure_quit_when_idle() {
-        // The window name must be unique for each test because cargo runs tests
-        // in parallel and we do not want to close the window of another test.
-        let window_name = c"reenter_filter_closure";
-
         post_thread_message(WM_USER);
 
         let running_filter_closure = Cell::new(false);
@@ -544,14 +526,7 @@ mod test {
             }
 
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                unsafe {
-                    MessageBoxA(
-                        ptr::null_mut(),
-                        ptr::null_mut(),
-                        window_name.as_ptr() as _,
-                        0,
-                    );
-                }
+                open_filter_test_dialog(c"reenter_filter_closure_quit_when_idle");
             }
 
             running_filter_closure.set(false);
