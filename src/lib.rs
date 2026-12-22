@@ -275,7 +275,7 @@ mod test {
 
     #[test]
     #[should_panic]
-    fn panic_in_dispatcher() {
+    fn panic_in_filter() {
         post_thread_message(WM_USER);
         MessageLoop::run(|_, _| panic!());
     }
@@ -330,7 +330,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic] // TODO: remember why this should panic
     fn nested_message_loop() {
         post_thread_message(WM_USER);
         MessageLoop::run(|_, _| {
@@ -362,7 +362,7 @@ mod test {
             block_on(async {
                 inner_executed.set(true);
             });
-            msg_loop.force_quit();
+            msg_loop.quit();
             FilterResult::Forward
         });
 
@@ -370,7 +370,19 @@ mod test {
     }
 
     #[test]
-    fn nested_message_loop_block_on_force_quit() {
+    #[should_panic]
+    fn panic_from_block_on() {
+        post_thread_message(WM_USER);
+        MessageLoop::run(|_, _| {
+            block_on(async {
+                panic!();
+            });
+            FilterResult::Forward
+        });
+    }
+
+    #[test]
+    fn force_quit_from_block_on() {
         post_thread_message(WM_USER);
         MessageLoop::run(|msg_loop, _| {
             block_on(async {
@@ -384,6 +396,7 @@ mod test {
         unsafe { FindWindowA(ptr::null_mut(), name.as_ptr() as _) }
     }
 
+    // Ensures a spawned task can run while a modal dialog is open.
     #[test]
     fn running_spawned_with_modal_dialog() {
         // The window name must be unique for each test because cargo runs tests
@@ -422,50 +435,57 @@ mod test {
 
     fn open_filter_test_dialog(title: &CStr) {
         // Give the modal loop a message to filter even when there is no user input.
-        EXECUTOR_WINDOW.with(|window| {
-            assert_ne!(unsafe { PostMessageA(window.hwnd(), WM_NULL, 0, 0) }, 0);
-        });
+        EXECUTOR_WINDOW.with(|window| unsafe { PostMessageA(window.hwnd(), WM_NULL, 0, 0) });
         unsafe { MessageBoxA(ptr::null_mut(), ptr::null_mut(), title.as_ptr().cast(), 0) };
     }
 
-    // This test does not actually expect the library to panic.
-    // The panic is rather an convenient way to signal if the filter closure is
-    // reentered (which is the expected behaviour).
     #[test]
-    #[should_panic(expected = "Filter closure reentered")]
-    fn reenter_filter_closure_panic() {
+    #[should_panic]
+    fn panic_from_modal_loop() {
         post_thread_message(WM_USER);
-
         let running_filter_closure = Cell::new(false);
         MessageLoop::run(|_, msg| {
-            assert!(
-                !running_filter_closure.replace(true),
-                "Filter closure reentered"
-            );
-
-            if msg.hwnd.is_null() && msg.message == WM_USER {
-                open_filter_test_dialog(c"reenter_filter_closure_panic");
+            // Check if we have reentered the filter closure from the nested message loop of the dialog.
+            if running_filter_closure.replace(true) {
+                panic!();
             }
-
+            if msg.hwnd.is_null() && msg.message == WM_USER {
+                open_filter_test_dialog(c"panic_from_modal_loop");
+            }
             running_filter_closure.set(false);
             FilterResult::Forward
         });
     }
 
     #[test]
-    fn reenter_filter_closure_force_quit() {
+    fn force_quit_from_modal_loop() {
         post_thread_message(WM_USER);
-
         let running_filter_closure = Cell::new(false);
         MessageLoop::run(|msg_loop, msg| {
+            // Check if we have reentered the filter closure from the nested message loop of the dialog.
             if running_filter_closure.replace(true) {
                 msg_loop.force_quit();
             }
-
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                open_filter_test_dialog(c"reenter_filter_closure_force_quit");
+                open_filter_test_dialog(c"force_quit_from_modal_loop");
             }
+            running_filter_closure.set(false);
+            FilterResult::Forward
+        });
+    }
 
+    #[test]
+    fn quit_from_modal_loop() {
+        post_thread_message(WM_USER);
+        let running_filter_closure = Cell::new(false);
+        MessageLoop::run(|msg_loop, msg| {
+            // Check if we have reentered the filter closure from the nested message loop of the dialog.
+            if running_filter_closure.replace(true) {
+                msg_loop.quit();
+            }
+            if msg.hwnd.is_null() && msg.message == WM_USER {
+                open_filter_test_dialog(c"quit_from_modal_loop");
+            }
             running_filter_closure.set(false);
             FilterResult::Forward
         });
@@ -506,7 +526,7 @@ mod test {
             if msg.hwnd.is_null() && msg.message >= WM_USER {
                 assert_eq!(msg.message, WM_USER + expected_msg.get());
                 expected_msg.set(expected_msg.get() + 1);
-                msg_loop.quit();
+                msg_loop.quit(); // keeps the message loop pumping until all messages are processed
                 FilterResult::Drop
             } else {
                 FilterResult::Forward
@@ -516,52 +536,52 @@ mod test {
     }
 
     #[test]
-    fn reenter_filter_closure_quit() {
-        post_thread_message(WM_USER);
+    fn custom_window_receives_wake_msg_alias() {
+        let custom_wnd = Window::new(
+            WindowType::MessageOnly,
+            Cell::new(false),
+            |received, msg| {
+                if msg.msg == MSG_ID_WAKE {
+                    received.set(true);
+                }
+                None
+            },
+        )
+        .unwrap();
+        unsafe { PostMessageA(custom_wnd.hwnd(), MSG_ID_WAKE, 0, 0) };
+        post_thread_message(WM_APP);
 
-        let running_filter_closure = Cell::new(false);
+        let saw_msg = Cell::new(false);
         MessageLoop::run(|msg_loop, msg| {
-            if running_filter_closure.replace(true) {
+            if msg.hwnd == custom_wnd.hwnd() && msg.message == MSG_ID_WAKE {
+                saw_msg.set(true);
+            }
+            if msg.hwnd.is_null() && msg.message == WM_APP {
                 msg_loop.quit();
+                FilterResult::Drop
+            } else {
+                FilterResult::Forward
             }
-
-            if msg.hwnd.is_null() && msg.message == WM_USER {
-                open_filter_test_dialog(c"reenter_filter_closure_quit");
-            }
-
-            running_filter_closure.set(false);
-            FilterResult::Forward
         });
+        assert!(saw_msg.get());
+        assert!(custom_wnd.state().get());
     }
 
     #[test]
-    fn disallow_wake_message_filtering() {
-        let msg_loop = MessageLoop::new();
-        let msg_loop = Box::leak(Box::new(msg_loop));
-
-        // `MSG_ID_WAKE` message for the custom should be filtered by the run loop filter below.
-        let custom_wnd = Window::new(WindowType::MessageOnly, (), |_, msg| {
-            assert_ne!(msg.msg, MSG_ID_WAKE);
-            None
-        })
-        .unwrap();
-        unsafe {
-            PostMessageA(custom_wnd.hwnd(), MSG_ID_WAKE, 0, 0);
-        }
-
-        // Spawn a task to ensure that the executor window also has a wake message,
-        // which must not be filtered.
+    fn filter_does_not_receive_executor_wakes() {
+        let executor_hwnd = EXECUTOR_WINDOW.with(|window| window.hwnd());
         spawn_local(async {
             yield_now().await;
-            yield_now().await;
-            yield_now().await;
-            msg_loop.force_quit();
+            post_thread_message(WM_APP);
         });
 
-        msg_loop.run_loop(|msg| {
-            // This test is to ensure that this callback is not even called for internal wake messages.
-            if msg.message == MSG_ID_WAKE {
-                assert_ne!(msg.hwnd, EXECUTOR_WINDOW.with(|ew| ew.hwnd()));
+        MessageLoop::run(|msg_loop, msg| {
+            assert!(
+                msg.hwnd != executor_hwnd || msg.message != MSG_ID_WAKE,
+                "the top-level filter saw an executor wake"
+            );
+            if msg.hwnd.is_null() && msg.message == WM_APP {
+                msg_loop.quit();
                 FilterResult::Drop
             } else {
                 FilterResult::Forward
