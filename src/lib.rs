@@ -172,19 +172,16 @@ impl MessageLoop {
     }
 
     fn run_loop(&self, filter: impl Fn(&MSG) -> FilterResult) {
-        let executor_hwnd = EXECUTOR_WINDOW.with(|ew| ew.hwnd());
-
         while !self.force_quit.get() {
             unsafe {
                 let mut msg = MaybeUninit::uninit();
-                if GetMessageA(msg.as_mut_ptr(), ptr::null_mut(), 0, 0) == 0 {
-                    return;
+                let result = GetMessageA(msg.as_mut_ptr(), ptr::null_mut(), 0, 0);
+                if result <= 0 {
+                    break;
                 }
                 let msg = msg.assume_init();
 
-                // Do not allow the filter to drop our wake messages.
-                let is_wake_message = msg.hwnd == executor_hwnd && msg.message == MSG_ID_WAKE;
-                if is_wake_message || filter(&msg) == FilterResult::Forward {
+                if filter(&msg) == FilterResult::Forward {
                     TranslateMessage(&msg);
                     DispatchMessageA(&msg);
                 }
@@ -220,6 +217,19 @@ impl MessageLoop {
     pub fn run(filter: impl Fn(&MessageLoop, &MSG) -> FilterResult) {
         let msg_loop = MessageLoop::new();
 
+        let executor_hwnd = EXECUTOR_WINDOW.with(|ew| ew.hwnd());
+        let filter_wrapper = |msg: &MSG| {
+            // Do not allow the user filter closure to drop our wake messages
+            // and also do not call it when force_quit is requested, to avoid
+            // re-entering the filter closure after it has panicked.
+            let is_wake_message = msg.hwnd == executor_hwnd && msg.message == MSG_ID_WAKE;
+            if is_wake_message || msg_loop.force_quit.get() {
+                FilterResult::Forward
+            } else {
+                filter(&msg_loop, msg)
+            }
+        };
+
         // Any modal window (i.e. a right-click menu) blocks the main message loop
         // and dispatches messages internally. To keep the executor running use a
         // hook to get access to modal windows' internal message loop.
@@ -228,7 +238,7 @@ impl MessageLoop {
         let _hook = unsafe {
             MsgFilterHook::register(|msg| {
                 panic::catch_unwind(AssertUnwindSafe(|| {
-                    let filter_result = filter(&msg_loop, msg);
+                    let filter_result = filter_wrapper(msg);
                     // When `force_quit()` is called, it has no real effect because we
                     // are running in a modal loop. Post a quit message to exit
                     // the modal message loop to store the panic payload.
@@ -247,7 +257,7 @@ impl MessageLoop {
                 })
             })
         };
-        msg_loop.run_loop(|msg| filter(&msg_loop, msg));
+        msg_loop.run_loop(filter_wrapper);
     }
 
     /// Quits the message loop as soon as possible.
@@ -582,6 +592,33 @@ mod test {
             );
             if msg.hwnd.is_null() && msg.message == WM_APP {
                 msg_loop.quit();
+                FilterResult::Drop
+            } else {
+                FilterResult::Forward
+            }
+        });
+    }
+
+    #[test]
+    fn modal_filter_does_not_receive_executor_wakes() {
+        let executor_hwnd = EXECUTOR_WINDOW.with(|window| window.hwnd());
+        spawn_local(async {
+            post_thread_message(WM_APP);
+            yield_now().await;
+            post_thread_message(WM_APP + 1);
+        });
+
+        MessageLoop::run(|msg_loop, msg| {
+            assert!(
+                msg.hwnd != executor_hwnd || msg.message != MSG_ID_WAKE,
+                "the top-level filter saw an executor wake"
+            );
+            if msg.hwnd.is_null() {
+                if msg.message == WM_APP {
+                    open_filter_test_dialog(c"modal_filter_does_not_receive_executor_wakes");
+                } else if msg.message == WM_APP + 1 {
+                    msg_loop.quit();
+                }
                 FilterResult::Drop
             } else {
                 FilterResult::Forward
