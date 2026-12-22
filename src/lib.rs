@@ -127,7 +127,7 @@ pub fn block_on<'a, T: 'a>(future: impl Future<Output = T> + 'a) -> T {
     let task = unsafe {
         spawn_unchecked_lifetime(async move {
             let result = future.await;
-            msg_loop.quit();
+            msg_loop.force_quit();
             result
         })
     };
@@ -161,20 +161,20 @@ pub enum FilterResult {
 /// loop. The message loop struct is used to control message loop behavior
 /// by passing it as an argument to the filter closure of [`MessageLoop::run`].
 pub struct MessageLoop {
-    quit: Cell<bool>,
+    force_quit: Cell<bool>,
 }
 
 impl MessageLoop {
     fn new() -> Self {
         Self {
-            quit: Cell::new(false),
+            force_quit: Cell::new(false),
         }
     }
 
     fn run_loop(&self, filter: impl Fn(&MSG) -> FilterResult) {
         let executor_hwnd = EXECUTOR_WINDOW.with(|ew| ew.hwnd());
 
-        while !self.quit.get() {
+        while !self.force_quit.get() {
             unsafe {
                 let mut msg = MaybeUninit::uninit();
                 if GetMessageA(msg.as_mut_ptr(), ptr::null_mut(), 0, 0) == 0 {
@@ -229,10 +229,10 @@ impl MessageLoop {
             MsgFilterHook::register(|msg| {
                 panic::catch_unwind(AssertUnwindSafe(|| {
                     let filter_result = filter(&msg_loop, msg);
-                    // When `quit()` is called, it has no real effect because we
+                    // When `force_quit()` is called, it has no real effect because we
                     // are running in a modal loop. Post a quit message to exit
                     // the modal message loop to store the panic payload.
-                    if msg_loop.quit.get() {
+                    if msg_loop.force_quit.get() {
                         PostMessageA(msg.hwnd, WM_QUIT, 0, 0);
                     }
                     filter_result == FilterResult::Drop
@@ -251,12 +251,12 @@ impl MessageLoop {
     }
 
     /// Quits the message loop as soon as possible.
-    pub fn quit(&self) {
-        self.quit.set(true);
+    pub fn force_quit(&self) {
+        self.force_quit.set(true);
     }
 
     /// Quits the message loop when there are no more messages to process.
-    pub fn quit_when_idle(&self) {
+    pub fn quit(&self) {
         unsafe { PostQuitMessage(0) };
     }
 }
@@ -281,7 +281,7 @@ mod test {
     }
 
     #[test]
-    fn message_loop_quit() {
+    fn message_loop_force_quit() {
         for i in 0..10 {
             post_thread_message(WM_USER + i);
         }
@@ -289,13 +289,13 @@ mod test {
             // This is the only message we observe because we quit the
             // loop right after it is received.
             assert_eq!(msg.message, WM_USER);
-            msg_loop.quit();
+            msg_loop.force_quit();
             FilterResult::Drop
         });
     }
 
     #[test]
-    fn message_loop_quit_when_idle() {
+    fn message_loop_quit() {
         for i in 0..10 {
             post_thread_message(WM_USER + i);
         }
@@ -303,7 +303,7 @@ mod test {
         MessageLoop::run(|msg_loop, msg| {
             assert_eq!(msg.message, WM_USER + expected_msg.get());
             expected_msg.set(expected_msg.get() + 1);
-            msg_loop.quit_when_idle();
+            msg_loop.quit();
             FilterResult::Drop
         });
         assert_eq!(expected_msg.get(), 10);
@@ -362,7 +362,7 @@ mod test {
             block_on(async {
                 inner_executed.set(true);
             });
-            msg_loop.quit();
+            msg_loop.force_quit();
             FilterResult::Forward
         });
 
@@ -370,11 +370,11 @@ mod test {
     }
 
     #[test]
-    fn nested_message_loop_block_on_quit() {
+    fn nested_message_loop_block_on_force_quit() {
         post_thread_message(WM_USER);
         MessageLoop::run(|msg_loop, _| {
             block_on(async {
-                msg_loop.quit();
+                msg_loop.force_quit();
             });
             FilterResult::Forward
         });
@@ -453,17 +453,17 @@ mod test {
     }
 
     #[test]
-    fn reenter_filter_closure_quit() {
+    fn reenter_filter_closure_force_quit() {
         post_thread_message(WM_USER);
 
         let running_filter_closure = Cell::new(false);
         MessageLoop::run(|msg_loop, msg| {
             if running_filter_closure.replace(true) {
-                msg_loop.quit();
+                msg_loop.force_quit();
             }
 
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                open_filter_test_dialog(c"reenter_filter_closure_quit");
+                open_filter_test_dialog(c"reenter_filter_closure_force_quit");
             }
 
             running_filter_closure.set(false);
@@ -506,7 +506,7 @@ mod test {
             if msg.hwnd.is_null() && msg.message >= WM_USER {
                 assert_eq!(msg.message, WM_USER + expected_msg.get());
                 expected_msg.set(expected_msg.get() + 1);
-                msg_loop.quit_when_idle();
+                msg_loop.quit();
                 FilterResult::Drop
             } else {
                 FilterResult::Forward
@@ -516,17 +516,17 @@ mod test {
     }
 
     #[test]
-    fn reenter_filter_closure_quit_when_idle() {
+    fn reenter_filter_closure_quit() {
         post_thread_message(WM_USER);
 
         let running_filter_closure = Cell::new(false);
         MessageLoop::run(|msg_loop, msg| {
             if running_filter_closure.replace(true) {
-                msg_loop.quit_when_idle();
+                msg_loop.quit();
             }
 
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                open_filter_test_dialog(c"reenter_filter_closure_quit_when_idle");
+                open_filter_test_dialog(c"reenter_filter_closure_quit");
             }
 
             running_filter_closure.set(false);
@@ -555,7 +555,7 @@ mod test {
             yield_now().await;
             yield_now().await;
             yield_now().await;
-            msg_loop.quit();
+            msg_loop.force_quit();
         });
 
         msg_loop.run_loop(|msg| {

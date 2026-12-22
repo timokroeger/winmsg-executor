@@ -442,7 +442,7 @@ mod test {
         unsafe { PostMessageA(w.hwnd(), WM_USER, 0, 0) };
         MessageLoop::run(|msg_loop, _| {
             if *w.state().borrow() {
-                msg_loop.quit();
+                msg_loop.force_quit();
             }
             FilterResult::Forward
         });
