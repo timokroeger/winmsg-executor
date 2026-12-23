@@ -29,8 +29,8 @@ thread_local! {
                 let runnable_ptr = NonNull::new_unchecked(msg.lparam as *mut _);
                 Runnable::<()>::from_raw(runnable_ptr)
             };
-            if let Err(panic_payload) = panic::catch_unwind(|| runnable.run()) {
-                PANIC_PAYLOAD.set(Some(panic_payload));
+            if let Err(payload) = panic::catch_unwind(|| runnable.run()) {
+                update_panic_payload(payload)
             }
             Some(0)
         } else {
@@ -38,6 +38,14 @@ thread_local! {
         }
     })
     .unwrap();
+}
+
+fn update_panic_payload(new_payload: Box<dyn Any + Send + 'static>) {
+    PANIC_PAYLOAD.with(|tls_payload| {
+        // Only keep the first panic payload as this is most likely the root cause of the problem.
+        let payload = tls_payload.take().unwrap_or(new_payload);
+        tls_payload.set(Some(payload));
+    });
 }
 
 /// An owned permission to join on a task (await its termination).
@@ -191,6 +199,10 @@ impl MessageLoop {
                 }
             }
         }
+
+        // Eat a `WM_QUIT` that is still pending due to force quiting out of the loop.
+        let mut msg = MSG::default();
+        unsafe { PeekMessageA(&mut msg, ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) };
     }
 
     /// Runs the message loop with a filter closure to inspect and drop messages before
@@ -219,11 +231,9 @@ impl MessageLoop {
 
         let executor_hwnd = EXECUTOR_WINDOW.with(|ew| ew.hwnd());
         let filter_wrapper = |msg: &MSG| {
-            // Do not allow the user filter closure to drop our wake messages
-            // and also do not call it when force_quit is requested, to avoid
-            // re-entering the filter closure after it has panicked.
+            // Do not allow the user filter closure to drop our wake messages.
             let is_wake_message = msg.hwnd == executor_hwnd && msg.message == MSG_ID_WAKE;
-            if is_wake_message || msg_loop.force_quit.get() {
+            if is_wake_message {
                 FilterResult::Forward
             } else {
                 filter(&msg_loop, msg)
@@ -237,35 +247,48 @@ impl MessageLoop {
         // ensuring that dispatchers will not be called after the end of the scope.
         let _hook = unsafe {
             MsgFilterHook::register(|msg| {
-                panic::catch_unwind(AssertUnwindSafe(|| {
-                    let filter_result = filter_wrapper(msg);
-                    // When `force_quit()` is called, it has no real effect because we
-                    // are running in a modal loop. Post a quit message to exit
-                    // the modal message loop to store the panic payload.
-                    if msg_loop.force_quit.get() {
-                        PostMessageA(msg.hwnd, WM_QUIT, 0, 0);
+                if msg_loop.force_quit.get() {
+                    // Only messages which were already pending before the a
+                    // force quit was requested or before a panic in the filter
+                    // can reach here. Forward them blindly for now to prevent
+                    // calling the panicked closure.
+                    return false;
+                }
+
+                match panic::catch_unwind(AssertUnwindSafe(|| filter_wrapper(msg))) {
+                    Ok(result) => {
+                        if msg_loop.force_quit.get() {
+                            PostQuitMessage(0);
+                        }
+                        result == FilterResult::Drop
                     }
-                    filter_result == FilterResult::Drop
-                }))
-                .unwrap_or_else(|payload| {
-                    PANIC_PAYLOAD.with(|panic_payload| {
-                        panic_payload.set(Some(payload));
-                    });
-                    // Also exit the modal loop ASAP when a panic occurs.
-                    PostMessageA(msg.hwnd, WM_QUIT, 0, 0);
-                    false
-                })
+                    Err(payload) => {
+                        update_panic_payload(payload);
+                        // Also set the force_quit flag so that the outer message
+                        // loop will exit after the modal loop returns.
+                        msg_loop.force_quit.set(true);
+                        PostQuitMessage(0);
+                        true // Drop the message that caused the panic
+                    }
+                }
             })
         };
         msg_loop.run_loop(filter_wrapper);
     }
 
-    /// Quits the message loop as soon as possible.
+    /// Stops this message loop before it fetches another message.
+    ///
+    /// The current message will still be dispatched according to the filter result.
+    /// Unhandled messages remain in the queue and will be dispatched when calling
+    /// [`block_on()`] or [`MessageLoop::run()`] again.
     pub fn force_quit(&self) {
         self.force_quit.set(true);
     }
 
-    /// Quits the message loop when there are no more messages to process.
+    /// Requests that the calling thread's message loop quit when its queue goes idle.
+    ///
+    /// All pending high priority messages will be dispatched before [`MessageLoop::run()`]
+    /// returns.
     pub fn quit(&self) {
         unsafe { PostQuitMessage(0) };
     }
@@ -283,11 +306,24 @@ mod test {
         unsafe { PostMessageA(ptr::null_mut(), msg, 0, 0) };
     }
 
+    fn no_wm_quit_in_queue() -> bool {
+        // A leftover WM_QUIT can terminate the next loop on this thread.
+        // Ensure that the modal loop did not leave a pending quit message.
+        let mut msg = MSG::default();
+        let pending =
+            unsafe { PeekMessageA(&mut msg, ptr::null_mut(), WM_QUIT, WM_QUIT, PM_REMOVE) };
+        pending == 0
+    }
+
     #[test]
-    #[should_panic]
     fn panic_in_filter() {
         post_thread_message(WM_USER);
-        MessageLoop::run(|_, _| panic!());
+        let payload = panic::catch_unwind(|| {
+            MessageLoop::run(|_, _| panic!("filter panic"));
+        })
+        .unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"filter panic"));
+        assert!(no_wm_quit_in_queue());
     }
 
     #[test]
@@ -302,6 +338,7 @@ mod test {
             msg_loop.force_quit();
             FilterResult::Drop
         });
+        assert!(no_wm_quit_in_queue());
     }
 
     #[test]
@@ -317,6 +354,7 @@ mod test {
             FilterResult::Drop
         });
         assert_eq!(expected_msg.get(), 10);
+        assert!(no_wm_quit_in_queue());
     }
 
     #[test]
@@ -400,6 +438,7 @@ mod test {
             });
             FilterResult::Forward
         });
+        assert!(no_wm_quit_in_queue());
     }
 
     fn window_by_name(name: &CStr) -> HWND {
@@ -468,6 +507,69 @@ mod test {
     }
 
     #[test]
+    #[should_panic(expected = "inner filter panic")]
+    fn nested_modal_loops_preserve_first_panic() {
+        post_thread_message(WM_USER);
+        let executor_hwnd = EXECUTOR_WINDOW.with(|window| window.hwnd());
+        let inner_dialog_open = Cell::new(false);
+        MessageLoop::run(|_, msg| {
+            if msg.hwnd.is_null() && msg.message == WM_USER {
+                open_filter_test_dialog(c"nested_modal_loops_outer");
+            } else if msg.hwnd == executor_hwnd && msg.message == WM_NULL {
+                if inner_dialog_open.replace(true) {
+                    panic!("inner filter panic");
+                }
+                open_filter_test_dialog(c"nested_modal_loops_inner");
+                // This invocation resumes after the inner filter has panicked.
+                panic!("outer filter panic");
+            }
+            FilterResult::Forward
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "first task panic")]
+    fn modal_loop_preserves_first_task_panic() {
+        post_thread_message(WM_USER);
+        let executor_hwnd = EXECUTOR_WINDOW.with(|window| window.hwnd());
+        MessageLoop::run(|msg_loop, msg| {
+            if msg.hwnd.is_null() && msg.message == WM_USER {
+                // Both tasks run before the outer loop can resume the first panic.
+                spawn_local(async { panic!("first task panic") });
+                spawn_local(async { panic!("second task panic") });
+                open_filter_test_dialog(c"modal_loop_preserves_first_task_panic");
+            } else if msg.hwnd == executor_hwnd && msg.message == WM_NULL {
+                msg_loop.force_quit();
+            }
+            FilterResult::Forward
+        });
+    }
+
+    #[test]
+    fn modal_filter_is_not_called_again_after_panic() {
+        post_thread_message(WM_USER);
+        let executor_hwnd = EXECUTOR_WINDOW.with(|window| window.hwnd());
+        let calls = Cell::new(0);
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| {
+            MessageLoop::run(|_, msg| {
+                calls.set(calls.get() + 1);
+                if msg.hwnd.is_null() && msg.message == WM_USER {
+                    // The dialog helper queues a second message behind this one.
+                    assert_ne!(unsafe { PostMessageA(executor_hwnd, WM_NULL, 0, 0) }, 0);
+                    open_filter_test_dialog(c"modal_filter_is_not_called_again_after_panic");
+                } else if msg.hwnd == executor_hwnd && msg.message == WM_NULL {
+                    panic!("filter panic");
+                }
+                FilterResult::Forward
+            });
+        }))
+        .unwrap_err();
+
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"filter panic"));
+        assert_eq!(calls.get(), 2, "the filter ran again after panicking");
+    }
+
+    #[test]
     fn force_quit_from_modal_loop() {
         post_thread_message(WM_USER);
         let running_filter_closure = Cell::new(false);
@@ -482,6 +584,7 @@ mod test {
             running_filter_closure.set(false);
             FilterResult::Forward
         });
+        assert!(no_wm_quit_in_queue());
     }
 
     #[test]
@@ -499,6 +602,7 @@ mod test {
             running_filter_closure.set(false);
             FilterResult::Forward
         });
+        assert!(no_wm_quit_in_queue());
     }
 
     #[test]
