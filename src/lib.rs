@@ -80,7 +80,10 @@ unsafe fn spawn_unchecked_lifetime<T>(future: impl Future<Output = T>) -> JoinHa
     // on the original thread.
     let (runnable, task) = unsafe {
         async_task::spawn_unchecked(future, move |runnable: Runnable| {
-            PostMessageA(hwnd, MSG_ID_WAKE, 0, runnable.into_raw().as_ptr() as _);
+            let ok = PostMessageA(hwnd, MSG_ID_WAKE, 0, runnable.into_raw().as_ptr() as _);
+            if ok == 0 {
+                std::process::abort();
+            }
         })
     };
 
