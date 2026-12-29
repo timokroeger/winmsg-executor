@@ -5,8 +5,8 @@
 [![docs.rs](https://img.shields.io/docsrs/winmsg-executor)](https://docs.rs/winmsg-executor)
 
 Per-thread async Rust executor for Windows.
-Each task is backed by a [message-only window][1].
-The executor thread runs the native [Windows message loop][2], which dispatches wake messages to the task's window procedure, which polls the task future.
+Tasks on the same thread share a [message-only window][1].
+The native [Windows message loop][2] dispatches wake messages to this window, whose window procedure polls the corresponding task.
 
 ## Features
 
