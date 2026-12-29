@@ -6,7 +6,7 @@ use std::{
     any::Any,
     cell::Cell,
     future::Future,
-    mem::{ManuallyDrop, MaybeUninit},
+    mem::{DropGuard, ManuallyDrop, MaybeUninit},
     panic::{self, AssertUnwindSafe},
     pin::{pin, Pin},
     ptr::{self, NonNull},
@@ -22,16 +22,13 @@ use crate::util::MsgFilterHook;
 const MSG_ID_WAKE: u32 = WM_USER;
 
 thread_local! {
-    static PANIC_PAYLOAD: Cell<Option<Box<dyn Any + Send + 'static>>> = const { Cell::new(None) };
     static EXECUTOR_WINDOW: Window<()> = Window::new(WindowType::MessageOnly, (), |_, msg| {
         if msg.msg == MSG_ID_WAKE {
             let runnable = unsafe {
                 let runnable_ptr = NonNull::new_unchecked(msg.lparam as *mut _);
                 Runnable::<()>::from_raw(runnable_ptr)
             };
-            if let Err(payload) = panic::catch_unwind(|| runnable.run()) {
-                update_panic_payload(payload)
-            }
+            runnable.run();
             Some(0)
         } else {
             None
@@ -40,18 +37,11 @@ thread_local! {
     .unwrap();
 }
 
-fn update_panic_payload(new_payload: Box<dyn Any + Send + 'static>) {
-    PANIC_PAYLOAD.with(|tls_payload| {
-        // Only keep the first panic payload as this is most likely the root cause of the problem.
-        let payload = tls_payload.take().unwrap_or(new_payload);
-        tls_payload.set(Some(payload));
-    });
-}
-
 /// An owned permission to join on a task (await its termination).
 ///
 /// If a `JoinHandle` is dropped, the task continues running in the
-/// background and its return value is lost.
+/// background and its return value is lost. If the task panics, awaiting
+/// the handle resumes the panic.
 pub struct JoinHandle<T> {
     task: ManuallyDrop<async_task::Task<T>>,
 }
@@ -79,12 +69,17 @@ unsafe fn spawn_unchecked_lifetime<T>(future: impl Future<Output = T>) -> JoinHa
     // receives the runnable is our own, meaning the runnable is also dropped
     // on the original thread.
     let (runnable, task) = unsafe {
-        async_task::spawn_unchecked(future, move |runnable: Runnable| {
-            let ok = PostMessageA(hwnd, MSG_ID_WAKE, 0, runnable.into_raw().as_ptr() as _);
-            if ok == 0 {
-                std::process::abort();
-            }
-        })
+        async_task::Builder::new()
+            .propagate_panic(true)
+            .spawn_unchecked(
+                |_| future,
+                move |runnable: Runnable| {
+                    let ok = PostMessageA(hwnd, MSG_ID_WAKE, 0, runnable.into_raw().as_ptr() as _);
+                    if ok == 0 {
+                        std::process::abort();
+                    }
+                },
+            )
     };
 
     // Trigger initial poll.
@@ -126,26 +121,30 @@ pub fn spawn_local<T: 'static>(future: impl Future<Output = T> + 'static) -> Joi
 ///
 /// # Panics
 ///
-/// Panics if the message loop quits before the future completes.
-/// This can happen when the future or any spawned task calls the
+/// The process aborts if the loop exits while the future is still pending.
+/// This can happen when the future or any spawned task call the
 /// `PostQuitMessage()` WinAPI function.
 pub fn block_on<'a, T: 'a>(future: impl Future<Output = T> + 'a) -> T {
     let msg_loop = &MessageLoop::new();
 
-    // Wrap the future so it quits the message loop when finished.
-    // SAFETY: All borrowed variables outlive the task itself because we only
-    // return from this function after the task has finished.
+    // SAFETY: Scheduling only posts a message and aborts on failure.
+    // The guard is installed before the message loop can poll the task.
     let task = unsafe {
         spawn_unchecked_lifetime(async move {
-            let result = future.await;
-            msg_loop.force_quit();
-            result
+            // Stop the loop on both completion and panic.
+            let _quit = DropGuard::new(msg_loop, MessageLoop::force_quit);
+            future.await
         })
     };
+    let mut task = DropGuard::new(task, |task| {
+        if !task.task.is_finished() {
+            std::process::abort();
+        }
+    });
 
     msg_loop.run_loop(|_| FilterResult::Forward);
 
-    poll_ready(task).expect("received unexpected quit message")
+    poll_ready(&mut *task).expect("received unexpected quit message")
 }
 
 fn poll_ready<T>(future: impl Future<Output = T>) -> Result<T, ()> {
@@ -173,12 +172,14 @@ pub enum FilterResult {
 /// by passing it as an argument to the filter closure of [`MessageLoop::run`].
 pub struct MessageLoop {
     force_quit: Cell<bool>,
+    panic_payload: Cell<Option<Box<dyn Any + Send>>>,
 }
 
 impl MessageLoop {
     fn new() -> Self {
         Self {
             force_quit: Cell::new(false),
+            panic_payload: Cell::new(None),
         }
     }
 
@@ -195,10 +196,6 @@ impl MessageLoop {
                 if filter(&msg) == FilterResult::Forward {
                     TranslateMessage(&msg);
                     DispatchMessageA(&msg);
-                }
-
-                if let Some(panic_payload) = PANIC_PAYLOAD.take() {
-                    panic::resume_unwind(panic_payload)
                 }
             }
         }
@@ -267,7 +264,9 @@ impl MessageLoop {
                         result == FilterResult::Drop
                     }
                     Err(payload) => {
-                        update_panic_payload(payload);
+                        // Keep the first panic across reentrant filter calls.
+                        let first = msg_loop.panic_payload.take().unwrap_or(payload);
+                        msg_loop.panic_payload.set(Some(first));
                         // Also set the force_quit flag so that the outer message
                         // loop will exit after the modal loop returns.
                         msg_loop.force_quit.set(true);
@@ -278,6 +277,9 @@ impl MessageLoop {
             })
         };
         msg_loop.run_loop(filter_wrapper);
+        if let Some(payload) = msg_loop.panic_payload.take() {
+            panic::resume_unwind(payload);
+        }
     }
 
     /// Stops this message loop before it fetches another message.
@@ -422,15 +424,54 @@ mod test {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "root panic")]
     fn panic_from_block_on() {
         post_thread_message(WM_USER);
         MessageLoop::run(|_, _| {
             block_on(async {
-                panic!();
+                panic!("root panic");
             });
             FilterResult::Forward
         });
+    }
+
+    #[test]
+    fn unrelated_panic_is_resumed_only_on_join() {
+        let task = spawn_local(async {
+            yield_now().await;
+            panic!("task panic");
+        });
+        block_on(yield_now());
+        let payload = panic::catch_unwind(AssertUnwindSafe(|| block_on(task))).unwrap_err();
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"task panic"));
+    }
+
+    #[test]
+    fn abort_on_pending_root() {
+        use std::{env, process::Command};
+
+        const CHILD: &str = "WINMSG_EXECUTOR_PENDING_ROOT_CHILD";
+        if env::var_os(CHILD).is_some() {
+            let _ = panic::catch_unwind(|| {
+                block_on(async {
+                    eprintln!("root started");
+                    unsafe { PostQuitMessage(0) };
+                    std::future::pending::<()>().await;
+                })
+            });
+            return;
+        }
+
+        let output = Command::new(env::current_exe().unwrap())
+            .args(["--exact", "test::abort_on_pending_root", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains("root started"),
+            "{stderr}"
+        );
     }
 
     #[test]
@@ -493,17 +534,19 @@ mod test {
     }
 
     #[test]
-    #[should_panic]
+    #[should_panic(expected = "modal filter panic")]
     fn panic_from_modal_loop() {
         post_thread_message(WM_USER);
         let running_filter_closure = Cell::new(false);
         MessageLoop::run(|_, msg| {
             // Check if we have reentered the filter closure from the nested message loop of the dialog.
             if running_filter_closure.replace(true) {
-                panic!();
+                panic!("modal filter panic");
             }
             if msg.hwnd.is_null() && msg.message == WM_USER {
                 open_filter_test_dialog(c"panic_from_modal_loop");
+                // A nested loop must not consume the outer filter's panic.
+                assert!(panic::catch_unwind(|| block_on(async {})).is_ok());
             }
             running_filter_closure.set(false);
             FilterResult::Forward
@@ -532,16 +575,14 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "first task panic")]
-    fn modal_loop_preserves_first_task_panic() {
+    fn modal_loop_isolates_detached_panics() {
         post_thread_message(WM_USER);
         let executor_hwnd = EXECUTOR_WINDOW.with(|window| window.hwnd());
         MessageLoop::run(|msg_loop, msg| {
             if msg.hwnd.is_null() && msg.message == WM_USER {
-                // Both tasks run before the outer loop can resume the first panic.
                 spawn_local(async { panic!("first task panic") });
                 spawn_local(async { panic!("second task panic") });
-                open_filter_test_dialog(c"modal_loop_preserves_first_task_panic");
+                open_filter_test_dialog(c"modal_loop_isolates_detached_panics");
             } else if msg.hwnd == executor_hwnd && msg.message == WM_NULL {
                 msg_loop.force_quit();
             }
