@@ -23,14 +23,15 @@ where
     pub unsafe fn register(handler: F) -> Self {
         assert!(MSG_FILTER_HOOK.get().is_null());
 
-        MSG_FILTER_HOOK.set(Box::into_raw(Box::new(handler)) as *mut ());
-
+        let handler = Box::new(handler);
         let handle = SetWindowsHookExA(
             WH_MSGFILTER,
             Some(hook_proc::<F>),
             ptr::null_mut(),
             GetCurrentThreadId(),
         );
+        assert!(!handle.is_null(), "failed to install message filter hook");
+        MSG_FILTER_HOOK.set(Box::into_raw(handler).cast());
         Self {
             handle,
             _lifetime_and_type: PhantomData,
@@ -53,6 +54,9 @@ unsafe extern "system" fn hook_proc<F>(code: i32, wparam: WPARAM, lparam: LPARAM
 where
     F: Fn(&MSG) -> bool,
 {
+    if code < 0 {
+        return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+    }
     let f = &*(MSG_FILTER_HOOK.get() as *mut F);
     let msg = &*(lparam as *const MSG);
     if f(msg) {

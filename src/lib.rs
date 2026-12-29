@@ -221,6 +221,7 @@ impl MessageLoop {
     /// # Panics and Reentrancy
     ///
     /// Panics if called from within another [`MessageLoop::run()`] filter closure.
+    /// Also panics if Windows fails to install the message filter hook.
     ///
     /// A call to [`block_on()`] from within the filter closure creates a nested message
     /// loop, which causes the filter closure to be re-entered when a modal window is open.
